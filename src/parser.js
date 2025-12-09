@@ -9,6 +9,8 @@
 
 // ---- Minimal RDF/JS-style DataFactory --------------------------------------
 
+const runConstantId = crypto.randomUUID().substring(0,6) 
+
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const OWL = 'http://www.w3.org/2002/07/owl#';
@@ -60,12 +62,13 @@ export const DefaultDataFactory = {
         return { termType: 'DefaultGraph', value: '' };
     },
     
-    quad(subject, predicate, object, graph) {
+    triple(subject, predicate, object, graph) {
         return {
             subject,
             predicate,
             object,
-            graph: graph || DefaultDataFactory.defaultGraph(),
+            // todo: removed graph for test, decide if keep or not!
+            // graph: graph || DefaultDataFactory.defaultGraph(),
         };
     }
 };
@@ -444,10 +447,28 @@ class Parser {
         this.pos = 0;
         this.baseIRI = options.baseIRI || null;
         this.factory = options.factory || DefaultDataFactory;
-        this.quads = [];
+        this.triples = [];
         this.blankNodeCounter = 0;
+
+        // NEW: quantifier info for the *document* graph
+        // universals: ?x, ?y, ... (by *name* -> term)
+        this.docUniversals = new Map();
         
-        // NEW: prefix mappings, e.g. { ex: 'http://example.org/' , '': 'http://example.org/base#' }
+        // existentials: blank nodes at top level (Set of terms)
+        this.docExistentials = new Set();
+
+        // NEW: where to send triples (top-level or a formula)
+        this.tripleSinkStack = [this.triples];
+
+        // NEW: stack of formula contexts (for existentials)
+        // each context: { triples: Triple[], existentials: Set<BlankNode> }
+        this.formulaContextStack = [];
+
+        // NEW: stack of bnode label environments (per graph)
+        // each env: Map<labelString, BlankNode>
+        this.bnodeLabelEnvStack = [new Map()];
+
+        // Existing: prefixes etc. (you already added this earlier)
         this.prefixes = Object.create(null);
     }
     
@@ -501,8 +522,12 @@ class Parser {
             }
         }
         return {
-            quads: this.quads,
-            baseIRI: this.baseIRI
+            termType: 'Document',
+            baseIRI: this.baseIRI,
+            prefixes: this.prefixes,
+            universals: Array.from(this.docUniversals.values()),
+            existentials: Array.from(this.docExistentials),
+            triples: this.triples,
         };
     }
     
@@ -598,9 +623,9 @@ class Parser {
         while (true) {
             const obj = this.parseExpression();
             if (inverse) {
-                this.emitQuad(obj, predicate, subject);
+                this.emitTriple(obj, predicate, subject);
             } else {
-                this.emitQuad(subject, predicate, obj);
+                this.emitTriple(subject, predicate, obj);
             }
             
             if (!this.match('COMMA')) break;
@@ -608,9 +633,10 @@ class Parser {
         }
     }
     
-    emitQuad(s, p, o) {
-        const q = this.factory.quad(s, p, o);
-        this.quads.push(q);
+    emitTriple(subject, predicate, object) {
+        const q = this.factory.triple(subject, predicate, object);
+        const sink = this.tripleSinkStack[this.tripleSinkStack.length - 1];
+        sink.push(q);
     }
     
     // ---- Verb (predicates, shorthands) -------------------------------------
@@ -745,20 +771,21 @@ class Parser {
         }
 
         // --- existing cases: blank nodes, vars, literals, numbers, booleans ---
-
         if (t.type === 'BLANK_NODE_LABEL') {
             this.consume('BLANK_NODE_LABEL');
-            return this.factory.blankNode(t.value);
+            return this.createLabeledBlankNode(t.value);
         }
 
         if (t.type === 'ANON') {
             this.consume('ANON');
-            return this.factory.blankNode(this.genBlankNodeId());
+            return this.createBlankNode();
         }
 
         if (t.type === 'QUICK_VAR') {
             this.consume('QUICK_VAR');
-            return this.factory.variable(t.value);
+            const v = this.factory.variable(t.value);
+            this.registerVariable(v);
+            return v;
         }
 
         if (t.type === 'STRING') {
@@ -775,14 +802,14 @@ class Parser {
             return this.factory.literal(t.value, datatype);
         }
 
-        // NEW: blank node property list: [ predicateObjectList ]
+        // List terms
         if (t.type === 'LBRACKET') {
             return this.parseBlankNodePropertyList();
         }
 
-        // Formulae / property lists still not implemented (next step)
+        // Formua terms
         if (t.type === 'LBRACE') {
-            throw new Notation3ParsingError('Formulae and property lists are not implemented in this parser yet');
+            return this.parseFormula();
         }
 
         throw new Notation3ParsingError(
@@ -859,7 +886,7 @@ class Parser {
         this.consume('LBRACKET');
 
         // fresh blank node that will be the subject of the inner predicateObjectList
-        const bn = this.factory.blankNode(this.genBlankNodeId());
+        const bn = this.createBlankNode();
 
         // In the grammar, there must be a predicateObjectList, but ANON ("[]")
         // is lexed as a single ANON token, so we won't see "LBRACKET RBRACKET" here.
@@ -872,13 +899,103 @@ class Parser {
         return bn;
     }
 
+    // formula ::= "{" formulaContent? "}"
+    // We parse the inside as a mini n3Doc, but:
+    // - triples go to a local sink
+    // - blank nodes created here are local existentials of this formula
+    parseFormula() {
+        const start = this.current();
+        this.consume('LBRACE');
+
+        const ctx = {
+            triples: [],
+            existentials: new Set()
+        };
+
+        // enter formula context
+        this.formulaContextStack.push(ctx);
+        this.tripleSinkStack.push(ctx.triples);
+        this.bnodeLabelEnvStack.push(new Map());
+
+        // formulaContent? -- sequence of statements/directives until "}"
+        while (!this.match('RBRACE') && !this.match('EOF')) {
+            if (this.match('AT_BASE') || this.match('AT_PREFIX')) {
+                // reuse directive parsing; affects global/base prefixes
+                this.parseN3Directive();
+                this.consumeIf('DOT');   // dot is optional inside {...}
+            } else {
+                this.parseTriples();
+                this.consumeIf('DOT');   // allow trailing "." or not
+            }
+        }
+
+        if (!this.match('RBRACE')) {
+            throw new Notation3ParsingError(
+                `Unterminated formula`, start.line, start.col
+            );
+        }
+
+        this.consume('RBRACE');
+
+        // leave formula context
+        this.bnodeLabelEnvStack.pop();
+        this.tripleSinkStack.pop();
+        this.formulaContextStack.pop();
+
+        return {
+            termType: 'Formula',
+            // Implicit universal quantification is global in N3,
+            // so graph terms from "{ ... }" get no local universals.
+            universals: [],
+            // Existentials local to this graph term (blank nodes created inside)
+            existentials: Array.from(ctx.existentials),
+            // Triples inside the { ... }
+            triples: ctx.triples
+        };
+    }
+
+
 
     
     // ---- Helpers ------------------------------------------------------------
     
     genBlankNodeId() {
         this.blankNodeCounter += 1;
-        return `b${this.blankNodeCounter}`;
+        return `b${runConstantId}_${this.blankNodeCounter}`;
+    }
+
+    // For unlabeled blank nodes ([], [ ... ], lists if you ever need bnodes there)
+    createBlankNode() {
+        const id = this.genBlankNodeId();
+        const bn = this.factory.blankNode(id);
+        this.registerBlankNode(bn);
+        return bn;
+    }
+
+    // For "_:label" blank nodes; scope is the current graph (doc or formula)
+    createLabeledBlankNode(label) {
+        const env = this.bnodeLabelEnvStack[this.bnodeLabelEnvStack.length - 1];
+
+        let bn = env.get(label);
+        if (!bn) {
+            const id = this.genBlankNodeId();
+            bn = this.factory.blankNode(id);
+            env.set(label, bn);
+            this.registerBlankNode(bn);
+        }
+        return bn;
+    }
+
+    // Register a blank node as existential in the *current* graph:
+    // - if in a formula: formula's E
+    // - otherwise: document's E
+    registerBlankNode(bn) {
+        if (this.formulaContextStack.length > 0) {
+            const ctx = this.formulaContextStack[this.formulaContextStack.length - 1];
+            ctx.existentials.add(bn);
+        } else {
+            this.docExistentials.add(bn);
+        }
     }
     
     resolveIRI(iriRefValue) {
@@ -893,6 +1010,16 @@ class Parser {
             }
         }
         return iriRefValue;
+    }
+
+    // Register a universal variable (?x, ?y, ...) for the *document* graph.
+    // Universals in N3 are implicitly quantified at the document level,
+    // even if they first appear only inside a graph term. :contentReference[oaicite:2]{index=2}
+    registerVariable(v) {
+        const name = v.value;
+        if (!this.docUniversals.has(name)) {
+            this.docUniversals.set(name, v);
+        }
     }
 }
 
