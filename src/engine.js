@@ -8,11 +8,17 @@
 
 // You probably already have these in your parser module.
 // Duplicated here for clarity; feel free to import instead.
+
+import { isBuiltinIRI, evaluateBuiltin } from './builtins.js';
+
 const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const LOG = 'http://www.w3.org/2000/10/swap/log#';
 
 const LOG_IMPLIES = LOG + 'implies';
 const LOG_IMPLIEDBY = LOG + 'impliedBy'
+
+const XSD = 'http://www.w3.org/2001/XMLSchema#';
+
 
 /**
 * Structural equality on terms (except we ignore Formula equality for now).
@@ -227,6 +233,21 @@ export class Engine {
             
             const pattern = patterns[index];
             
+            const predIRI = pattern.predicate &&
+            pattern.predicate.termType === 'NamedNode'
+            ? pattern.predicate.value
+            : null;
+            
+            if (predIRI && isBuiltinIRI(predIRI)) {
+                // Builtin triple: ask builtins module for matching bindings.
+                const newBindingsList = evaluateBuiltin(pattern, bindings);
+                for (const nb of newBindingsList) {
+                    backtrack(index + 1, nb);
+                }
+                return;
+            }
+            
+            // Normal triple: match against facts (your existing code)
             for (const fact of facts) {
                 const newBindings = this._unifyTriple(pattern, fact, bindings);
                 if (newBindings) {
@@ -347,7 +368,6 @@ export class Engine {
             throw new Error(`Pretty printing is not supported for terms of type ${term.termType}.`)
         }
     }
-    
     _prettyTerm(term, indent = 0) {
         if (!term) return '⟂';
         
@@ -362,7 +382,7 @@ export class Engine {
             return `?${term.value}`;
             
             case 'Literal':
-            return JSON.stringify(term.value);
+            return this._prettyLiteral(term);
             
             case 'Formula': {
                 const pad = ' '.repeat(indent);
@@ -411,4 +431,48 @@ export class Engine {
         
         return `${pad}${s} ${p} ${o}`;
     }
+    _prettyLiteral(lit) {
+        const dt = lit.datatype && lit.datatype.value;
+        const lang = lit.language || '';
+        const lex = lit.value;
+        
+        // Language-tagged
+        if (lang) {
+            return `"${this._escapeString(lex)}"@${lang}`;
+        }
+        
+        // Untyped or xsd:string
+        if (!dt || dt === XSD + 'string') {
+            return `"${this._escapeString(lex)}"`;
+        }
+        
+        // xsd:boolean: print bare true/false
+        if (dt === XSD + 'boolean') {
+            // Normalise common lexical forms
+            const v = lex === '1' ? 'true' : lex === '0' ? 'false' : lex;
+            return v;
+        }
+        
+        // Numeric types: print bare
+        if (
+            dt === XSD + 'integer' ||
+            dt === XSD + 'decimal' ||
+            dt === XSD + 'double'
+        ) {
+            return lex;
+        }
+        
+        // Other typed literals: "lex"^^<datatype>
+        return `"${this._escapeString(lex)}"^^<${dt}>`;
+    }
+    
+    _escapeString(s) {
+        return s
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, '\\n')
+        .replace(/\r/g, '\\r')
+        .replace(/\t/g, '\\t');
+    }
+    
 }

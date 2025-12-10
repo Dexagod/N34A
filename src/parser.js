@@ -284,21 +284,26 @@ function tokenize(input) {
         const start = i;
         let sawDot = false;
         let sawExp = false;
-        
-        // digits before dot
-        while (isDigit(peek())) advance();
-        
-        if (peek() === '.') {
+
+        // Case 1: leading '.' for numbers like ".5"
+        if (peek() === '.' && isDigit(peek(1))) {
             sawDot = true;
-            advance();
-            if (!isDigit(peek())) {
-                // It's just ".", backtrack and treat as '.'
-                i = start;
-                return false;
-            }
+            advance(); // consume '.'
             while (isDigit(peek())) advance();
+        } else {
+            // digits before optional dot
+            while (isDigit(peek())) advance();
+
+            // Only treat '.' as part of the number if it is followed by a digit.
+            if (peek() === '.' && isDigit(peek(1))) {
+                sawDot = true;
+                advance(); // consume '.'
+                while (isDigit(peek())) advance();
+            }
+            // else: leave '.' in the stream so the main loop will tokenise it as DOT
         }
-        
+
+        // Optional exponent part
         if (peek() === 'e' || peek() === 'E') {
             sawExp = true;
             advance();
@@ -308,12 +313,13 @@ function tokenize(input) {
             }
             while (isDigit(peek())) advance();
         }
-        
+
         const raw = input.slice(start, i);
         const type = sawExp ? 'DOUBLE' : (sawDot ? 'DECIMAL' : 'INTEGER');
         add(type, raw);
         return true;
     }
+
     
     function readIdentifier() {
         const id = readWhile(isNameChar);
@@ -383,6 +389,16 @@ function tokenize(input) {
             add('QUICK_VAR', name);
             continue;
         }
+
+        if (ch === '^') {
+            if (peek(1) === '^') {
+                advance(2);
+                add('HATHAT')
+                continue;
+            } else {
+                advance(); add('CARET'); continue; 
+            }
+        }
         
         // Punctuation and operators
         if (ch === '.') { advance(); add('DOT'); continue; }
@@ -395,7 +411,6 @@ function tokenize(input) {
         if (ch === '[') { advance(); add('LBRACKET'); continue; }
         if (ch === ']') { advance(); add('RBRACKET'); continue; }
         if (ch === '!') { advance(); add('BANG'); continue; }
-        if (ch === '^') { advance(); add('CARET'); continue; }
         if (ch === ':') { advance(); add('COLON'); continue; }
         
         // Multi-char verb operators: =>, <=, <-
@@ -818,42 +833,6 @@ class Parser {
     }
 
     
-    
-    parseRdfLiteral() {
-        const strTok = this.consume('STRING');
-        let language = null;
-        let datatype = null;
-        
-        if (this.match('LANGTAG')) {
-            const langTok = this.consume('LANGTAG');
-            language = langTok.value;
-        } else if (this.match('IDENT') && this.current().value === '^^') {
-            // We do not tokenize "^^" specially in the lexer in this minimal version.
-            // If you need ^^ support, you can extend the tokenizer & parser.
-            throw new Notation3ParsingError('Typed string literals with ^^ are not implemented in this minimal parser');
-        }
-        
-        if (language) {
-            return this.factory.literal(strTok.value, language);
-        }
-        return this.factory.literal(strTok.value);
-    }
-    
-    parseNumericLiteral() {
-        const t = this.current();
-        this.pos++;
-        let datatypeIRI;
-        if (t.type === 'INTEGER') {
-            datatypeIRI = XSD + 'integer';
-        } else if (t.type === 'DECIMAL') {
-            datatypeIRI = XSD + 'decimal';
-        } else {
-            datatypeIRI = XSD + 'double';
-        }
-        const dt = this.factory.namedNode(datatypeIRI);
-        return this.factory.literal(t.value, dt);
-    }
-
     // collection ::= "(" object* ")"
     // N3-style List term, *not* RDF Collections here.
     // We represent it as:
@@ -954,7 +933,111 @@ class Parser {
         };
     }
 
+    // ---- Literals -------------------------------------
 
+    parseRdfLiteral() {
+        const strTok = this.consume('STRING');
+        let language = '';
+        let datatypeIRI = null;
+
+        // "foo"@en
+        if (this.match('LANGTAG')) {
+            const langTok = this.consume('LANGTAG');
+            language = langTok.value;
+        }
+        // "foo"^^xsd:Date  or  "foo"^^<http://...>
+        else if (this.match('HATHAT')) {
+            this.consume('HATHAT');
+            datatypeIRI = this.parseDatatypeIri();
+        }
+
+        if (datatypeIRI) {
+            // Datatyped literal
+            const dtNode = this.factory.namedNode(datatypeIRI);
+            return this.factory.literal(strTok.value, dtNode);
+        }
+
+        if (language) {
+            // Language-tagged literal
+            return this.factory.literal(strTok.value, language);
+        }
+
+        // Plain / xsd:string literal
+        return this.factory.literal(strTok.value);
+    }
+
+    parseNumericLiteral() {
+        const t = this.current();
+        this.pos++;
+        let datatypeIRI;
+        if (t.type === 'INTEGER') {
+            datatypeIRI = XSD + 'integer';
+        } else if (t.type === 'DECIMAL') {
+            datatypeIRI = XSD + 'decimal';
+        } else {
+            datatypeIRI = XSD + 'double';
+        }
+        const dt = this.factory.namedNode(datatypeIRI);
+        return this.factory.literal(t.value, dt);
+    }
+
+        // Parse the IRI that appears after ^^ in a typed literal.
+    // Supports:
+    //   "..."^^<http://...>
+    //   "..."^^xsd:Date
+    //   "..."^^:Local
+    parseDatatypeIri() {
+        const t = this.current();
+
+        // <absolute-or-relative>
+        if (t.type === 'IRIREF') {
+            this.consume('IRIREF');
+            return this.resolveIRI(t.value);
+        }
+
+        // prefixed name: ex:Foo
+        if (t.type === 'IDENT' && this.lookahead().type === 'COLON') {
+            const prefixTok = this.consume('IDENT');   // ex
+            this.consume('COLON');                     // :
+
+            const prefixName = prefixTok.value;
+            const base = this.prefixes[prefixName];
+            if (!base) {
+                throw new Notation3ParsingError(`Unknown prefix "${prefixName}"`, t.line, t.col);
+            }
+
+            let local = '';
+            if (this.match('IDENT')) {
+                local = this.consume('IDENT').value;
+            }
+
+            return base + local;
+        }
+
+        // default prefix: :Foo
+        if (t.type === 'COLON') {
+            this.consume('COLON');
+
+            if (!this.match('IDENT')) {
+                const tt = this.current();
+                throw new Notation3ParsingError(
+                    `Expected local name after ':' in datatype IRI`, tt.line, tt.col
+                );
+            }
+
+            const local = this.consume('IDENT').value;
+            const base = this.prefixes[''];
+            if (!base) {
+                throw new Notation3ParsingError('Default prefix ":" is not defined for datatype IRI');
+            }
+
+            return base + local;
+        }
+
+        throw new Notation3ParsingError(
+            `Expected IRI or prefixed name after "^^"`, t.line, t.col
+        );
+    }
 
     
     // ---- Helpers ------------------------------------------------------------
